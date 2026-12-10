@@ -134,13 +134,19 @@ Question: {question}"""
         except Exception as exc:
             last_error = exc
             err_lower = str(exc).lower()
-            is_model_unavailable = (
+            is_transient_or_missing = (
                 "not_found" in err_lower
                 or "not found" in err_lower
                 or "404" in err_lower
                 or "is not supported" in err_lower
+                or "503" in err_lower
+                or "unavailable" in err_lower
+                or "high demand" in err_lower
+                or "overloaded" in err_lower
             )
-            if is_model_unavailable:
+            if is_transient_or_missing:
+                if "503" in err_lower or "unavailable" in err_lower:
+                    time.sleep(0.5)
                 continue
             raise exc
 
@@ -736,6 +742,11 @@ def handle_query(
             raise HTTPException(
                 status_code=429,
                 detail="Gemini API rate limit reached. Please wait a moment and try again.",
+            )
+        if "503" in err_lower or "unavailable" in err_lower or "high demand" in err_lower:
+            raise HTTPException(
+                status_code=503,
+                detail="Gemini models are temporarily experiencing high demand. Please try again in a few seconds.",
             )
         raise HTTPException(status_code=500, detail=str(e))
 
