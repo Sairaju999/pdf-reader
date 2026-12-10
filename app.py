@@ -1,15 +1,25 @@
 import os
 import re
 import math
-import json
+import time
 from collections import Counter
 import fitz  # PyMuPDF
-from anthropic import Anthropic
+from google import genai
+from google.genai import types
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
 import uvicorn
 
 # ---------- Ultra-Fast In-Memory BM25 & Chunk Pipeline ----------
+
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+FALLBACK_GEMINI_MODELS = (
+    "gemini-flash-latest",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+)
+
 
 class BM25Retriever:
     def __init__(self, chunks, k1=1.5, b=0.75):
@@ -55,8 +65,9 @@ class BM25Retriever:
 
         scores.sort(key=lambda x: x[0], reverse=True)
         # If all scores are 0, return top_k chunks anyway for fallback context
-        results = [chunk for score, chunk in scores[:top_k]]
+        results = [chunk for _, chunk in scores[:top_k]]
         return results
+
 
 # Global in-memory storage for fast document retrieval
 STORED_DOCUMENT = {
@@ -66,7 +77,14 @@ STORED_DOCUMENT = {
     "retriever": None
 }
 
+
+def get_server_api_key():
+    return os.environ.get("GEMINI_API_KEY", "").strip().strip('"').strip("'")
+
+
 def extract_chunks(file_bytes, chunk_size=1000, overlap=100):
+    chunk_size = max(200, min(int(chunk_size), 3000))
+    overlap = min(overlap, chunk_size // 2)
     doc = fitz.open(stream=file_bytes, filetype="pdf")
     chunks = []
     for page_num, page in enumerate(doc, start=1):
@@ -79,11 +97,14 @@ def extract_chunks(file_bytes, chunk_size=1000, overlap=100):
             end = start + chunk_size
             chunk_text = text[start:end]
             chunks.append({"text": chunk_text, "page": page_num})
+            if end >= len(text):
+                break
             start = end - overlap
     return doc.page_count, chunks
 
-def ask_claude(question, context_chunks, api_key, model="claude-sonnet-4-6"):
-    client = Anthropic(api_key=api_key)
+
+def ask_gemini(question, context_chunks, api_key, model=DEFAULT_GEMINI_MODEL):
+    client = genai.Client(api_key=api_key)
     context_str = "\n\n".join(f"[Page {c['page']}]: {c['text']}" for c in context_chunks)
 
     prompt = f"""Answer the question clearly using ONLY the context below. \
@@ -96,24 +117,35 @@ Context:
 
 Question: {question}"""
 
-    try:
-        response = client.messages.create(
-            model=model,
-            max_tokens=1000,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return response.content[0].text
-    except Exception as e:
-        err_msg = str(e)
-        if "not_found_error" in err_msg or "404" in err_msg or "invalid_request_error" in err_msg:
-            # Fallback to standard Claude 3.5 Sonnet model name if custom alias is rejected by API key
-            response = client.messages.create(
-                model="claude-3-5-sonnet-20241022",
-                max_tokens=1000,
-                messages=[{"role": "user", "content": prompt}],
+    candidate_models = [model] + [m for m in FALLBACK_GEMINI_MODELS if m != model]
+    last_error = None
+
+    for candidate in candidate_models:
+        try:
+            response = client.models.generate_content(
+                model=candidate,
+                contents=prompt,
+                config=types.GenerateContentConfig(max_output_tokens=2048),
             )
-            return response.content[0].text
-        raise e
+            answer_text = (response.text or "").strip()
+            if not answer_text:
+                raise ValueError("Gemini returned an empty response.")
+            return answer_text
+        except Exception as exc:
+            last_error = exc
+            err_lower = str(exc).lower()
+            is_model_unavailable = (
+                "not_found" in err_lower
+                or "not found" in err_lower
+                or "404" in err_lower
+                or "is not supported" in err_lower
+            )
+            if is_model_unavailable:
+                continue
+            raise exc
+
+    raise last_error
+
 
 # ---------- FastAPI Application ----------
 
@@ -225,6 +257,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-weight: 500;
             color: #e4e4e7;
             margin-bottom: 0.4rem;
+        }
+        .hint {
+            font-size: 0.75rem;
+            color: #a1a1aa;
+            margin-top: 0.35rem;
+            display: block;
+        }
+        .hint a {
+            color: #60a5fa;
+            text-decoration: none;
+        }
+        .hint a:hover {
+            text-decoration: underline;
         }
         input[type="text"], input[type="password"], select, textarea {
             width: 100%;
@@ -347,6 +392,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-size: 0.9rem;
             line-height: 1.5;
         }
+        .error-box {
+            margin-top: 1rem;
+            background: rgba(239, 68, 68, 0.12);
+            border: 1px solid rgba(248, 113, 113, 0.45);
+            color: #fca5a5;
+            padding: 0.85rem 1rem;
+            border-radius: 8px;
+            font-size: 0.9rem;
+            line-height: 1.4;
+        }
         .hidden { display: none; }
         .spinner {
             display: inline-block;
@@ -374,16 +429,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div class="card">
                     <h2>⚙️ Settings</h2>
                     <div class="field">
-                        <label for="apiKey">Anthropic API Key <span style="font-size:0.75rem; color:#4ade80; font-weight:normal;">(Default Active on Server)</span></label>
-                        <input type="password" id="apiKey" placeholder="Leave empty to use default server key" value="">
+                        <label for="apiKey">Gemini API Key __SERVER_KEY_STATUS__</label>
+                        <input type="password" id="apiKey" placeholder="__API_KEY_PLACEHOLDER__" value="">
+                        <span class="hint">Free key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a></span>
                     </div>
                     <div class="field">
-                        <label for="model">Claude Model</label>
+                        <label for="model">Gemini Model</label>
                         <select id="model">
-                            <option value="claude-sonnet-4-6" selected>claude-sonnet-4-6</option>
-                            <option value="claude-3-5-sonnet-20241022">claude-3-5-sonnet-20241022</option>
-                            <option value="claude-3-5-haiku-20241022">claude-3-5-haiku-20241022</option>
-                            <option value="claude-3-7-sonnet-20250219">claude-3-7-sonnet-20250219</option>
+                            <option value="gemini-flash-latest" selected>gemini-flash-latest (Recommended)</option>
+                            <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                            <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+                            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
                         </select>
                     </div>
                     <div class="field">
@@ -429,6 +485,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <input type="text" id="questionInput" placeholder="e.g., What are the key findings or main topics in this document?" onkeydown="if(event.key==='Enter') submitQuery()">
                     </div>
                     <button class="btn" id="submitBtn" onclick="submitQuery()">Ask PDF Reader</button>
+                    <div id="queryError" class="error-box hidden"></div>
 
                     <div id="answerSection" class="hidden" style="margin-top: 1.5rem;">
                         <div style="background: #121215; border: 1px solid #27272a; border-radius: 10px; padding: 1.25rem;">
@@ -447,23 +504,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <script>
+        function escapeHtml(str) {
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
         async function uploadFile(file) {
             if (!file) return;
             const prompt = document.getElementById('uploadPrompt');
             const status = document.getElementById('uploadStatus');
             const metrics = document.getElementById('metricsPanel');
             const queryCard = document.getElementById('queryCard');
-            
-            prompt.innerHTML = `<span class="spinner"></span> Reading & Indexing ${file.name}...`;
+            const queryError = document.getElementById('queryError');
+
+            prompt.innerHTML = `<span class="spinner"></span> Reading & Indexing ${escapeHtml(file.name)}...`;
             status.innerText = '';
-            
+            queryError.classList.add('hidden');
+
             const formData = new FormData();
             formData.append('file', file);
             formData.append('chunk_size', document.getElementById('chunkSize').value);
 
             try {
                 const res = await fetch('/api/upload', { method: 'POST', body: formData });
-                
+
                 let data;
                 const contentType = res.headers.get("content-type") || "";
                 if (contentType.includes("application/json")) {
@@ -472,7 +540,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     const text = await res.text();
                     data = { detail: text || `Server returned status ${res.status}` };
                 }
-                
+
                 if (res.ok) {
                     prompt.innerText = `📄 ${file.name}`;
                     document.getElementById('metaName').innerText = data.filename;
@@ -480,14 +548,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     document.getElementById('metaChunks').innerText = data.chunks;
                     metrics.classList.remove('hidden');
                     queryCard.classList.remove('hidden');
-                    status.innerHTML = `<span style="color:#4ade80;">✓ Indexed successfully in 0.05s.</span>`;
+                    status.innerHTML = `<span style="color:#4ade80;">✓ Indexed successfully in ${data.elapsed_sec ?? '0.05'}s.</span>`;
                 } else {
                     prompt.innerText = 'Click or Drag PDF file here';
-                    status.innerHTML = `<span style="color:#f87171;">⚠️ ${data.detail || 'Failed to upload PDF'}</span>`;
+                    status.innerHTML = `<span style="color:#f87171;">⚠️ ${escapeHtml(data.detail || 'Failed to upload PDF')}</span>`;
                 }
             } catch (err) {
                 prompt.innerText = 'Click or Drag PDF file here';
-                status.innerHTML = `<span style="color:#f87171;">⚠️ Connection error: ${err.message}</span>`;
+                status.innerHTML = `<span style="color:#f87171;">⚠️ Connection error: ${escapeHtml(err.message)}</span>`;
             }
         }
 
@@ -500,12 +568,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             const answerSection = document.getElementById('answerSection');
             const answerText = document.getElementById('answerText');
             const sourcesContainer = document.getElementById('sourcesContainer');
+            const queryError = document.getElementById('queryError');
 
             if (!question) return;
 
             submitBtn.disabled = true;
-            submitBtn.innerHTML = `<span class="spinner"></span> Querying Claude...`;
+            submitBtn.innerHTML = `<span class="spinner"></span> Querying Gemini...`;
             answerSection.classList.add('hidden');
+            queryError.classList.add('hidden');
+            queryError.innerText = '';
 
             try {
                 const formData = new FormData();
@@ -515,7 +586,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 formData.append('top_k', topK);
 
                 const res = await fetch('/api/query', { method: 'POST', body: formData });
-                
+
                 let data;
                 const contentType = res.headers.get("content-type") || "";
                 if (contentType.includes("application/json")) {
@@ -526,27 +597,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 }
 
                 if (res.ok) {
-                    let parsedMarkdown = (typeof marked !== 'undefined' && marked.parse) ? marked.parse(data.answer) : data.answer;
+                    let parsedMarkdown = (typeof marked !== 'undefined' && marked.parse)
+                        ? marked.parse(data.answer)
+                        : escapeHtml(data.answer);
                     let formatted = parsedMarkdown.replace(/\((?:p\.|page\s+)(\d+)\)|\[(?:p\.|page\s+)(\d+)\]/gi, (match, p1, p2) => {
                         const page = p1 || p2;
                         return `<span class="page-tag">Page ${page}</span>`;
                     });
-                    
+
                     answerText.innerHTML = formatted;
-                    
+
                     sourcesContainer.innerHTML = data.sources.map(s => `
                         <div class="source-card">
-                            <div class="source-page">Page ${s.page}</div>
-                            <div class="source-text">${s.text}</div>
+                            <div class="source-page">Page ${escapeHtml(s.page)}</div>
+                            <div class="source-text">${escapeHtml(s.text)}</div>
                         </div>
                     `).join('');
 
                     answerSection.classList.remove('hidden');
                 } else {
-                    alert(`Error: ${data.detail || 'Failed to query Claude'}`);
+                    queryError.innerText = `⚠️ ${data.detail || 'Failed to query Gemini'}`;
+                    queryError.classList.remove('hidden');
                 }
             } catch (err) {
-                alert(`Error: ${err.message}`);
+                queryError.innerText = `⚠️ ${err.message}`;
+                queryError.classList.remove('hidden');
             } finally {
                 submitBtn.disabled = false;
                 submitBtn.innerText = 'Ask PDF Reader';
@@ -566,59 +641,104 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return HTML_TEMPLATE
+    has_server_key = bool(get_server_api_key())
+    if has_server_key:
+        status_badge = '<span style="font-size:0.75rem; color:#4ade80; font-weight:normal;">(Default Active on Server)</span>'
+        placeholder = "Leave empty to use default server key"
+    else:
+        status_badge = '<span style="font-size:0.75rem; color:#fbbf24; font-weight:normal;">(Enter Key Below)</span>'
+        placeholder = "Paste your AIza... Gemini API key"
+
+    html = HTML_TEMPLATE.replace("__SERVER_KEY_STATUS__", status_badge)
+    html = html.replace("__API_KEY_PLACEHOLDER__", placeholder)
+    return html
+
 
 @app.post("/api/upload")
 async def handle_upload(file: UploadFile = File(...), chunk_size: int = Form(1000)):
-    if not file.filename.lower().endswith(".pdf"):
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-    
+
     try:
+        started_at = time.perf_counter()
         content = await file.read()
         page_count, chunks = extract_chunks(content, chunk_size=chunk_size)
-        
-        # Build ultra-fast in-memory BM25 index (0.05 seconds!)
+        if not chunks:
+            raise HTTPException(
+                status_code=400,
+                detail="No extractable text found in this PDF (scanned/image-only PDFs are not supported).",
+            )
+
         retriever = BM25Retriever(chunks)
         STORED_DOCUMENT["filename"] = file.filename
         STORED_DOCUMENT["pages"] = page_count
         STORED_DOCUMENT["chunks"] = chunks
         STORED_DOCUMENT["retriever"] = retriever
+        elapsed_sec = round(time.perf_counter() - started_at, 2)
 
         return {
             "filename": file.filename,
             "pages": page_count,
-            "chunks": len(chunks)
+            "chunks": len(chunks),
+            "elapsed_sec": elapsed_sec,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/query")
 def handle_query(
     question: str = Form(...),
     api_key: str = Form(""),
-    model: str = Form("claude-sonnet-4-6"),
-    top_k: int = Form(5)
+    model: str = Form(DEFAULT_GEMINI_MODEL),
+    top_k: int = Form(5),
 ):
-    resolved_api_key = api_key.strip() or os.environ.get("ANTHROPIC_API_KEY", "")
+    resolved_api_key = api_key.strip().strip('"').strip("'") or get_server_api_key()
     if not resolved_api_key:
-        raise HTTPException(status_code=400, detail="Please enter your Anthropic API Key in Settings.")
-    
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter your Gemini API Key in Settings (get a free key at aistudio.google.com/apikey).",
+        )
+
     if not STORED_DOCUMENT["retriever"]:
         raise HTTPException(status_code=400, detail="Please upload a PDF document first.")
 
     try:
         retriever = STORED_DOCUMENT["retriever"]
-        top_chunks = retriever.search(question, top_k=int(top_k))
-        answer = ask_claude(question, top_chunks, resolved_api_key, model=model)
+        clamped_top_k = max(1, min(int(top_k), 15))
+        top_chunks = retriever.search(question, top_k=clamped_top_k)
+        answer = ask_gemini(question, top_chunks, resolved_api_key, model=model)
         sources = [{"page": c["page"], "text": c["text"]} for c in top_chunks]
         return {
             "answer": answer,
-            "sources": sources
+            "sources": sources,
         }
     except Exception as e:
+        err_lower = str(e).lower()
+        if (
+            "api_key_invalid" in err_lower
+            or "api key not valid" in err_lower
+            or "unauthenticated" in err_lower
+            or "permission_denied" in err_lower
+            or "401" in err_lower
+            or "403" in err_lower
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid Gemini API key. Check GEMINI_API_KEY in Render Environment or paste a valid key from aistudio.google.com/apikey in Settings.",
+            )
+        if "resource_exhausted" in err_lower or "429" in err_lower or "quota" in err_lower:
+            raise HTTPException(
+                status_code=429,
+                detail="Gemini API rate limit reached. Please wait a moment and try again.",
+            )
         raise HTTPException(status_code=500, detail=str(e))
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))

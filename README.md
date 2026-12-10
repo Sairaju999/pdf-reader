@@ -1,9 +1,8 @@
 # 📄 PDF Reader
 
-> **An ultra-fast, lightweight, and professional AI-powered PDF Q&A assistant built with FastAPI, PyMuPDF, BM25 Indexing, and Anthropic Claude.**
+> **An ultra-fast, lightweight, and professional AI-powered PDF Q&A assistant built with FastAPI, PyMuPDF, BM25 Indexing, and Google Gemini.**
 
 🌐 **Live Application URL**: [https://pdf-reader-ik1o.onrender.com](https://pdf-reader-ik1o.onrender.com)
-
 
 ---
 
@@ -18,8 +17,8 @@ PDF Reader uses an end-to-end **Retrieval-Augmented Generation (RAG)** pipeline 
 └─────────────────┘     └───────────────────────┘     └──────────────────────┘
                                                                  │
 ┌─────────────────┐     ┌───────────────────────┐                │
-│ 5. Cited Answer │ <── │ 4. Claude LLM Query   │ <──────────────┘
-│    (Page Badges)│     │    (claude-sonnet-4-6)│  Context Passages
+│ 5. Cited Answer │ <── │ 4. Gemini LLM Query   │ <──────────────┘
+│    (Page Badges)│     │    (gemini-flash)     │  Context Passages
 └─────────────────┘     └───────────────────────┘
 ```
 
@@ -33,16 +32,16 @@ PDF Reader uses an end-to-end **Retrieval-Augmented Generation (RAG)** pipeline 
 - The BM25 algorithm computes Inverse Document Frequency (IDF) and term frequency weights for all terms in the document, creating a lightweight keyword index.
 
 ### 3. Relevant Context Retrieval
-- When a user types a question (e.g., *"What are the main findings in Section 3?"*), the BM25 engine searches all indexed passages and ranks the top-5 most relevant passages matching the query terms.
+- When a user types a question (e.g., *"What are the main findings in Section 3?"*), the BM25 engine searches all indexed passages and ranks the top-K most relevant passages matching the query terms.
 
-### 4. AI Reasoning & Citation Generation (`Anthropic Claude`)
-- The top-5 retrieved passages, complete with their page metadata `[Page X]`, are bundled into a structured prompt sent to Anthropic's Claude API (`claude-sonnet-4-6` or `claude-3-5-sonnet`).
-- Claude reasons over the retrieved context, constructs a detailed response, and inserts page citation tags like `(p.3)` for every claim.
+### 4. AI Reasoning & Citation Generation (`Google Gemini`)
+- The top-K retrieved passages, complete with their page metadata `[Page X]`, are bundled into a structured prompt sent to Google's Gemini API (`gemini-flash-latest` with automatic fallback).
+- Gemini reasons over the retrieved context, constructs a detailed response, and inserts page citation tags like `(p.3)` for every claim.
 
 ### 5. Interactive Frontend Rendering
 - The response is delivered to the custom single-page web interface.
 - Citation strings like `(p.3)` are automatically transformed into styled blue **`Page 3`** badges.
-- Users can click **View Cited Sources & Context** to inspect the raw passages used by Claude to generate the answer.
+- Users can click **View Cited Sources & Context** to inspect the raw passages used by Gemini to generate the answer.
 
 ---
 
@@ -51,8 +50,9 @@ PDF Reader uses an end-to-end **Retrieval-Augmented Generation (RAG)** pipeline 
 - **⚡ Instant PDF Indexing (<0.05s)**: Upload and index large PDFs instantly with zero wait times.
 - **💬 Cited Page Answers**: Returns concise answers with interactive `Page X` citation tags.
 - **🎨 Sleek Dark Mode UI**: Minimalist single-page interface with a pure black background (`#000000`) and modern `Inter` typography.
-- **🔍 Source Inspection**: Expandable accordion allowing you to view exact page passages sent to Claude.
-- **🛡️ Built-in API Fallback**: Handles Anthropic model aliases gracefully with automatic fallback.
+- **🔍 Source Inspection**: Expandable accordion allowing you to view exact page passages sent to Gemini.
+- **🆓 Free Gemini API Support**: Works with a free API key from [Google AI Studio](https://aistudio.google.com/).
+- **🛡️ Built-in Model Fallback**: Automatically falls back across active Gemini Flash models if a model alias is unavailable.
 
 ---
 
@@ -61,7 +61,7 @@ PDF Reader uses an end-to-end **Retrieval-Augmented Generation (RAG)** pipeline 
 - **Backend**: Python 3.10+, [FastAPI](https://fastapi.tiangolo.com/), Uvicorn
 - **PDF Processing**: [PyMuPDF (fitz)](https://pymupdf.readthedocs.io/)
 - **Search Engine**: In-Memory BM25 Ranker
-- **LLM Integration**: [Anthropic Claude Python SDK](https://github.com/anthropics/anthropic-sdk-python)
+- **LLM Integration**: [Google GenAI Python SDK (`google-genai`)](https://github.com/googleapis/python-genai)
 - **Frontend**: HTML5, Vanilla CSS3 (Dark Theme), JavaScript (Fetch API)
 - **Deployment**: [Render.com](https://render.com/) Python Web Service
 
@@ -70,7 +70,7 @@ PDF Reader uses an end-to-end **Retrieval-Augmented Generation (RAG)** pipeline 
 ## 💻 Local Setup & Running
 
 ### 1. Prerequisites
-Ensure you have Python 3.10+ installed on your system.
+Ensure you have Python 3.10+ installed on your system and a free Gemini API key from [Google AI Studio](https://aistudio.google.com/).
 
 ### 2. Clone Repository & Install Dependencies
 ```bash
@@ -79,8 +79,14 @@ cd pdf-reader
 pip install -r requirements.txt
 ```
 
-### 3. Run Application
+### 3. Set API Key & Run Application
 ```bash
+export GEMINI_API_KEY="AIza..."
+python app.py
+```
+On Windows PowerShell:
+```powershell
+$env:GEMINI_API_KEY="AIza..."
 python app.py
 ```
 Open your browser and navigate to:
@@ -90,12 +96,12 @@ Open your browser and navigate to:
 
 ## 🌐 Deploying to Render
 
-1. Click the **Deploy to Render** button above or connect your GitHub repository to Render.
+1. Connect your GitHub repository to Render.
 2. Select **Python Web Service** with the following settings:
-   - **Build Command**: `pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install -r requirements.txt`
+   - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `python app.py`
-3. Add an Environment Variable:
-   - `ANTHROPIC_API_KEY`: *your sk-ant-... key*
+3. Add an Environment Variable in Render Dashboard → **Environment**:
+   - `GEMINI_API_KEY`: *your `AIza...` key from [Google AI Studio](https://aistudio.google.com/)*
 
 ---
 
@@ -105,7 +111,7 @@ Open your browser and navigate to:
 | :--- | :--- | :--- |
 | `GET` | `/` | Renders the single-page HTML/CSS/JS frontend interface. |
 | `POST` | `/api/upload` | Uploads a `.pdf` file and creates the in-memory BM25 index. |
-| `POST` | `/api/query` | Queries retrieved passages with Claude and returns answers with page citations. |
+| `POST` | `/api/query` | Queries retrieved passages with Gemini and returns answers with page citations. |
 
 ---
 
@@ -113,7 +119,7 @@ Open your browser and navigate to:
 
 ```text
 .
-├── app.py              # Main FastAPI application, BM25 ranker, & Claude API integration
+├── app.py              # Main FastAPI application, BM25 ranker, & Gemini API integration
 ├── requirements.txt    # Python dependencies
 ├── render.yaml         # Render Blueprint deployment configuration
 └── README.md           # Documentation & project guide

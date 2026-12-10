@@ -1,8 +1,5 @@
-pysqlite3-binary
 fastapi
 uvicorn
 python-multipart
 pymupdf
-chromadb
-anthropic
-sentence-transformers
+google-genai
