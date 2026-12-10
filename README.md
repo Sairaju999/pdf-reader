@@ -2,7 +2,7 @@
 
 > **An ultra-fast, lightweight, and professional AI-powered PDF Q&A assistant built with FastAPI, PyMuPDF, BM25 Indexing, and Google Gemini.**
 
-🌐 **Live Application URL**: [https://pdf-reader-ik1o.onrender.com](https://pdf-reader-ik1o.onrender.com)
+🌐 **Live Application URL**: [https://pdf-reader-1-03rg.onrender.com](https://pdf-reader-1-03rg.onrender.com)
 
 ---
 
